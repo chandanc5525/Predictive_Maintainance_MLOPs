@@ -1,229 +1,257 @@
+"""
+Module: data_preprocessing.py
+
+Purpose:
+Preprocess the ingested preventive maintenance dataset.
+
+Responsibilities:
+- Separate features and target.
+- Remove unwanted columns.
+- Split training and testing datasets.
+- Handle missing values.
+- Encode categorical features.
+- Scale numerical features.
+- Apply SMOTE to training data.
+- Save the fitted preprocessing transformer.
+"""
+
 import logging
+import pickle
+
 import pandas as pd
-from imblearn.over_sampling import SMOTE
-from imblearn.pipeline import Pipeline as ImbPipeline
+
 from sklearn.model_selection import train_test_split
 from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
 from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import StandardScaler, OneHotEncoder
-from config import TARGET_COLUMN
+
+from imblearn.over_sampling import SMOTE
+
+from config import (
+    DROP_COL,
+    TARGET_COL,
+    RANDOM_STATE,
+    TEST_SIZE,
+    MODEL_DIR,
+    TRANSFORMER_PATH
+)
+
+logger = logging.getLogger(__name__)
 
 
-def separate_features_target(df):
+def data_preprocessing(df):
+    """
+    Preprocess the ingested dataset.
 
-    """Separate independent features (X) and target (y)."""
+    Args:
+        df (pd.DataFrame): Ingested dataset.
 
-    try:
+    Returns:
+        tuple: Processed training features, testing features,
+               training target and testing target.
 
-        logging.info("Separating features and target.")
-
-        if TARGET_COLUMN not in df.columns:
-            raise ValueError(f"Target column {TARGET_COLUMN} not found.")
-
-        if df[TARGET_COLUMN].isnull().any():
-            raise ValueError("Target column contains missing values.")
-
-        X = df.drop(columns=[TARGET_COLUMN])
-        y = df[TARGET_COLUMN]
-
-        if y.nunique() != 2:
-            raise ValueError("Target must contain exactly two classes.")
-
-        logging.info(f"Features Shape: {X.shape}")
-        logging.info(f"Target Shape: {y.shape}")
-
-        return X, y
-
-    except Exception:
-
-        logging.exception("Feature and target separation failed.")
-        raise
-
-
-def identify_feature_types(X):
-
-    """Identify numerical and categorical features."""
+    Raises:
+        ValueError: If dataset validation fails.
+        Exception: If preprocessing fails.
+    """
 
     try:
+        logger.info("Starting data preprocessing.")
 
+        # Step 1: Validate Target
+        if TARGET_COL not in df.columns:
+            raise ValueError(
+                f"Target column {TARGET_COL} not found."
+            )
+
+        # Step 2: Remove Rows with Missing Target
+        df = df.dropna(subset=[TARGET_COL]).copy()
+
+        # Step 3: Separate Features and Target
+        y = df[TARGET_COL]
+
+        X = df.drop(
+            columns=[TARGET_COL],
+            errors="ignore"
+        )
+
+        # Step 4: Remove Unwanted Columns
+        X = X.drop(
+            columns=DROP_COL,
+            errors="ignore"
+        )
+
+        if X.empty or X.shape[1] == 0:
+            raise ValueError("No feature columns available.")
+
+        feature_columns = X.columns.tolist()
+
+        logger.info("Feature and target separation completed.")
+
+        # Step 5: Identify Numerical and Categorical Features
         numerical_features = X.select_dtypes(
             include=["number"]
         ).columns.tolist()
 
         categorical_features = X.select_dtypes(
-            include=["object", "category", "bool"]
+            exclude=["number"]
         ).columns.tolist()
 
-        logging.info(f"Numerical Features: {numerical_features}")
-        logging.info(f"Categorical Features: {categorical_features}")
-
-        return numerical_features, categorical_features
-
-    except Exception:
-
-        logging.exception("Feature identification failed.")
-        raise
-
-
-def build_preprocessor(numerical_features, categorical_features):
-
-    """Build numerical and categorical preprocessing pipelines."""
-
-    try:
-
+        # Step 6: Numerical Preprocessing
         numerical_pipeline = Pipeline(
             steps=[
-                ("imputer", SimpleImputer(strategy="median")),
-                ("scaler", StandardScaler())
+                (
+                    "imputer",
+                    SimpleImputer(strategy="median")
+                ),
+                (
+                    "scaler",
+                    StandardScaler()
+                )
             ]
         )
+
+        # Step 7: Categorical Preprocessing
+        try:
+            encoder = OneHotEncoder(
+                handle_unknown="ignore",
+                sparse_output=True
+            )
+        except TypeError:
+            # Compatibility with older scikit-learn versions
+            encoder = OneHotEncoder(
+                handle_unknown="ignore",
+                sparse=True
+            )
 
         categorical_pipeline = Pipeline(
             steps=[
-                ("imputer", SimpleImputer(strategy="most_frequent")),
-                ("encoder", OneHotEncoder(handle_unknown="ignore"))
+                (
+                    "imputer",
+                    SimpleImputer(strategy="most_frequent")
+                ),
+                (
+                    "encoder",
+                    encoder
+                )
             ]
         )
 
+        # Step 8: Column Transformer
         transformers = []
 
         if numerical_features:
             transformers.append(
-                ("numerical", numerical_pipeline, numerical_features)
+                (
+                    "numerical",
+                    numerical_pipeline,
+                    numerical_features
+                )
             )
 
         if categorical_features:
             transformers.append(
-                ("categorical", categorical_pipeline, categorical_features)
+                (
+                    "categorical",
+                    categorical_pipeline,
+                    categorical_features
+                )
             )
-
-        if not transformers:
-            raise ValueError("No usable features found.")
 
         preprocessor = ColumnTransformer(
             transformers=transformers,
             remainder="drop"
         )
 
-        logging.info("Preprocessing pipeline created successfully.")
+        # Step 9: Train-Test Split
+        class_counts = y.value_counts()
 
-        return preprocessor
-
-    except Exception:
-
-        logging.exception("Preprocessor creation failed.")
-        raise
-
-
-def split_data(X, y, test_size=0.2, random_state=42):
-
-    """Split dataset into training and testing datasets."""
-
-    try:
-
-        logging.info("Splitting dataset.")
-
-        if y.value_counts().min() < 2:
-            raise ValueError("Each class requires at least two records.")
+        if len(class_counts) < 2 or class_counts.min() < 2:
+            raise ValueError(
+                "Each target class must contain at least "
+                "two records for stratified splitting."
+            )
 
         X_train, X_test, y_train, y_test = train_test_split(
             X,
             y,
-            test_size=test_size,
-            random_state=random_state,
+            test_size=TEST_SIZE,
+            random_state=RANDOM_STATE,
             stratify=y
         )
 
-        logging.info(f"Training Shape: {X_train.shape}")
-        logging.info(f"Testing Shape: {X_test.shape}")
+        logger.info("Train-test split completed.")
 
-        return X_train, X_test, y_train, y_test
-
-    except Exception:
-
-        logging.exception("Dataset splitting failed.")
-        raise
-
-
-def data_preprocessing(df):
-
-    """Execute preprocessing and SMOTE resampling."""
-
-    try:
-
-        logging.info("Starting data preprocessing.")
-
-        # Step 1: Separate Features and Target
-        X, y = separate_features_target(df)
-
-        # Step 2: Identify Feature Types
-        numerical_features, categorical_features = (
-            identify_feature_types(X)
-        )
-
-        # Step 3: Split Dataset
-        X_train, X_test, y_train, y_test = split_data(X, y)
-
-        # Step 4: Build Preprocessor
-        preprocessor = build_preprocessor(
-            numerical_features,
-            categorical_features
-        )
-
-        # Step 5: Apply Preprocessing
+        # Step 10: Fit Transformer on Training Data Only
         X_train_processed = preprocessor.fit_transform(X_train)
 
+        # Transform Testing Data Without Refitting
         X_test_processed = preprocessor.transform(X_test)
 
-        # Step 6: Apply SMOTE to Training Data Only
-        min_class_count = y_train.value_counts().min()
+        logger.info("Feature transformation completed.")
 
-        if min_class_count < 2:
-            raise ValueError("Insufficient minority samples for SMOTE.")
+        # Step 11: Apply SMOTE Only on Training Data
+        train_class_counts = y_train.value_counts()
 
-        k_neighbors = min(5, min_class_count - 1)
+        if train_class_counts.min() >= 2:
+            k_neighbors = min(
+                5,
+                int(train_class_counts.min()) - 1
+            )
 
-        smote = SMOTE(
-            random_state=42,
-            k_neighbors=k_neighbors
+            smote = SMOTE(
+                random_state=RANDOM_STATE,
+                k_neighbors=k_neighbors
+            )
+
+            X_train_processed, y_train = smote.fit_resample(
+                X_train_processed,
+                y_train
+            )
+
+            logger.info("SMOTE applied successfully.")
+
+        else:
+            logger.warning(
+                "SMOTE skipped because a training class "
+                "contains fewer than two samples."
+            )
+
+        # Step 12: Save Transformer
+        MODEL_DIR.mkdir(
+            parents=True,
+            exist_ok=True
         )
 
-        X_train_resampled, y_train_resampled = (
-            smote.fit_resample(X_train_processed, y_train)
-        )
-
-        # Step 7: Log Class Distribution
-        logging.info(
-            f"Original Training Distribution: "
-            f"{y_train.value_counts().to_dict()}"
-        )
-
-        logging.info(
-            f"Resampled Training Distribution: "
-            f"{y_train_resampled.value_counts().to_dict()}"
-        )
-
-        logging.info(
-            f"Training Shape After SMOTE: {X_train_resampled.shape}"
-        )
-
-        logging.info(
-            f"Testing Shape: {X_test_processed.shape}"
-        )
-
-        logging.info("Data preprocessing completed successfully.")
-
-        return {
-            "X_train": X_train_resampled,
-            "X_test": X_test_processed,
-            "y_train": y_train_resampled,
-            "y_test": y_test,
+        transformer_bundle = {
             "preprocessor": preprocessor,
-            "smote": smote
+            "feature_columns": feature_columns,
+            "target_column": TARGET_COL,
+            "drop_columns": DROP_COL
         }
 
-    except Exception:
+        with open(TRANSFORMER_PATH, "wb") as file:
+            pickle.dump(transformer_bundle, file)
 
-        logging.exception("Data preprocessing failed.")
+        logger.info(
+            "Transformer saved successfully: %s",
+            TRANSFORMER_PATH
+        )
+
+        logger.info(
+            "Preprocessing completed. Train: %s, Test: %s",
+            X_train_processed.shape,
+            X_test_processed.shape
+        )
+
+        return (
+            X_train_processed,
+            X_test_processed,
+            y_train,
+            y_test
+        )
+
+    except Exception:
+        logger.exception("Data preprocessing failed.")
         raise
